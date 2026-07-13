@@ -2,7 +2,8 @@
 
 **Author:** Hannah Kim
 **Branch:** `bugfix/mixtape`
-**Bugs fixed:** #1 (streak resets), #4 (rating notifications), #5 (playlist last song) — 3 of 5 required.
+**Bugs fixed:** #1 (streak resets), #4 (rating notifications), #5 (playlist last song),
+#2 (stale "listening now" feed), #3 (duplicate search results) — all 5 (3 required + 2 stretch).
 
 > **AI disclosure:** I used an AI assistant to help orient myself in the codebase (summarizing each
 > service file and tracing call chains) and to sanity-check my root-cause reasoning. Every fix was
@@ -188,9 +189,116 @@ empty-playlist test still returns `[]` without error.
 
 ---
 
+### Bug #2 — "Friends Listening Now" shows people from yesterday
+*File: `services/feed_service.py` · Commit: `fix: scope listening-now feed to today, not a rolling 24h window`*
+
+**Reported symptom (user impact).** nova opened her feed around 9am and saw darius "listening now" to a
+song he'd played at 11pm the night before, then gone to bed. Anything from the previous evening keeps
+hanging around in the feed until the *same time* the next day.
+
+**Reproduction.** I seeded a friend (darius) with a single `ListeningEvent` timestamped ~1 hour before
+midnight (i.e. late "yesterday"), then called `get_friends_listening_now(nova.id)` at a simulated
+morning "now." The friend still showed up. The "until the same time the next day" detail in the report
+is the tell — it's exactly the signature of a fixed-length rolling window, not a per-day reset.
+
+**Root cause.** The recency filter was a **rolling 24-hour window**, not "today":
+
+```python
+RECENT_THRESHOLD = timedelta(hours=24)
+...
+cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD
+```
+
+A listen at 11pm is only ~10 hours old at 9am the next morning, so `listened_at >= cutoff` is still
+true and the event stays in the feed. It only ages out at 11pm the following night — precisely the
+"lingers until the same time the next day" behavior nova described. The window's *length* was fine; its
+*anchor* was wrong. "Listening now" should reset at the day boundary, but the code anchored the cutoff
+to a moving point 24 hours behind the current instant instead of to the start of the current day.
+
+**Fix.** Anchor the cutoff to the start of the current calendar day (UTC) instead of subtracting a
+fixed 24h, and drop the now-unused `RECENT_THRESHOLD`:
+
+```python
+cutoff = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+```
+
+Now last night's 11pm listen falls before today's midnight and is excluded; a listen at 00:30 this
+morning is included.
+
+**Side-effect check.** I confirmed both sides of the new boundary: a friend who listened *after*
+midnight today still appears, and a friend whose only listen was *before* midnight is dropped. I also
+checked `get_activity_feed()` in the same file, which is intentionally **not** recency-filtered (its
+docstring says so) — it returned both events unchanged, confirming I only altered the "listening now"
+path and didn't accidentally narrow the general activity feed. The empty-friends early return still
+short-circuits to `[]`.
+
+---
+
+### Bug #3 — The same song shows up multiple times in search
+*File: `services/search_service.py` · Commit: `fix: drop needless song_tags join that duplicated search results`*
+
+**Reported symptom (user impact).** simone searched "Anthem" and *Crown Heights Anthem* by Borough Kings
+came back three times — identical entries. Songs with fewer tags appear once; the repeat count tracks
+the number of tags on the song.
+
+**Reproduction.** The duplication is driven by tag count, so I built a song with three tags
+(`rap`, `hip-hop`, `boom bap`) and searched its title. At the SQL level the query returns **3 rows** for
+that single song — one per tag — which is the source of the duplicates. (See the "found the root cause"
+note below for why the wrapped function currently masks this in one API mode: the reproduction of the
+underlying duplicate-row generation is the deterministic, version-independent one.)
+
+**How I found the root cause.** I read `search_songs` top-down. The `.filter()` only matches on
+`Song.title` / `Song.artist` — it never references tags — yet the query begins with
+`.outerjoin(song_tags, Song.id == song_tags.c.song_id)`. A left join against a many-to-many association
+table emits one row per matching child, so a song with N tags yields N rows. I confirmed the mechanism
+three ways on a 3-tag song: the raw SQL join returns **3** rows; SQLAlchemy 2.0's
+`select(Song)...scalars().all()` returns **3**; but the code's legacy `db.session.query(Song).all()`
+returns **1**, because the legacy `Query` API silently de-duplicates ORM entities by primary key. That
+last fact is what makes this fragile rather than fine: the duplicate rows are really being produced, and
+the only thing hiding them is an implicit behavior of the older query API that disappears the moment
+anyone migrates a line to the recommended 2.0 `select()` style.
+
+**Root cause.** The `outerjoin(song_tags)` is dead weight — it contributes nothing to filtering or to
+the selected columns (tags are loaded separately via the `Song.tags` relationship inside `to_dict()`),
+and it fans a single logical match out into one row per tag. The join, not the serialization, is what
+multiplies the results.
+
+**Fix.** Remove the `outerjoin(song_tags)` entirely (and the now-unused `song_tags` import) so the query
+selects each matching `Song` exactly once, independent of tag count and independent of which query API
+is used:
+
+```python
+results = (
+    db.session.query(Song)
+    .filter(db.or_(Song.title.ilike(f"%{query}%"), Song.artist.ilike(f"%{query}%")))
+    .all()
+)
+```
+
+I preferred dropping the join over slapping `.distinct()` on top because the join served no purpose;
+`.distinct()` would have papered over an unnecessary join and still left the fan-out in the SQL.
+
+**Side-effect check.** After the change I confirmed tags are still present in each result
+(`to_dict()` reads them from the relationship, not the removed join), that a zero-tag song and a
+one-tag song each still return exactly once, and that `select(Song)...scalars().all()` now returns 1 —
+i.e. the fix holds even under the 2.0 API where the old code would have shown the duplicates. All four
+`test_search_*` cases (including the multi-tag "exactly once" assertion) and the full suite stay green.
+
+---
+
 ## Summary of verification
 
 Before fixes: `3 failed, 10 passed` (the Sunday-streak test and both playlist tests failed —
-reproducing bugs #1 and #5). After fixes: **`13 passed`**, plus a manual check confirming bug #4's
-rating notification is created for the sharer and skipped on self-rating. Each fix is a separate commit
-on `bugfix/mixtape` in conventional-commit format.
+reproducing bugs #1 and #5). After all fixes: **`13 passed`**, plus targeted manual checks for the
+three bugs without a failing seeded test:
+
+- **#4** — the rating notification is created for the sharer and skipped on self-rating.
+- **#2** — a friend who listened after midnight today appears; a friend whose only listen was before
+  midnight is excluded; the unfiltered `get_activity_feed` is unaffected.
+- **#3** — the multi-tag song returns exactly once through `search_songs`, tags remain populated, and
+  the query returns a single row even under the SQLAlchemy 2.0 `select()` API (where the original join
+  would have surfaced the duplicates). Note: because the code uses the legacy `Query` API, whose
+  implicit primary-key de-duplication masked the duplicate rows in this environment, I reproduced #3 at
+  its source (the join emitting one row per tag) rather than through visibly-tripled endpoint output.
+
+Each fix is a separate commit on `bugfix/mixtape` in conventional-commit format.
